@@ -70,6 +70,30 @@ static NSString *ThermalText(NSDictionary *dict)
     return [NSString stringWithFormat:@"%@", v];
 }
 
+static NSString *ProcLine(void)
+{
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t len = 0;
+    errno = 0;
+    if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0)
+        return [NSString stringWithFormat:@"进程   thermalmonitord 查询失败 errno=%d", errno];
+    char *buf = malloc(len);
+    if (!buf) return @"进程   thermalmonitord 查询失败";
+    int n = -1;
+    if (sysctl(mib, 4, buf, &len, NULL, 0) == 0) {
+        n = 0;
+        struct kinfo_proc *kp = (struct kinfo_proc *)buf;
+        size_t cnt = len / sizeof(struct kinfo_proc);
+        for (size_t i = 0; i < cnt; i++)
+            if (strcmp(kp[i].kp_proc.p_comm, "thermalmonitord") == 0) n++;
+    }
+    int e = errno;
+    free(buf);
+    if (n < 0) return [NSString stringWithFormat:@"进程   thermalmonitord 查询失败 errno=%d", e];
+    return n ? [NSString stringWithFormat:@"进程   thermalmonitord 运行中 ×%d", n]
+             : @"进程   thermalmonitord 未运行 ✓";
+}
+
 // ---------------------------------------------------------------------------
 // Kernel-side ownership fixup (Terminus krw).
 // The stock file is root:wheel 0644.  We are uid 501, so once it is root-owned

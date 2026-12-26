@@ -10,7 +10,7 @@ The kernel read/write primitive is Terminus (Apple Neural Engine carrier,
 
 | Button | What it does |
 |---|---|
-| 检查当前状态 | Prints stat, entry count, `com.apple.thermalmonitord` value, and whether the file still equals the bundled original bytes. |
+| 检查当前状态 | Says whether the plist is in the initial (byte-identical to the bundled original) or modified state, and whether file ownership/permissions are normal (expects 501:501 0755). |
 | 禁用启动 | Prints the state first. If not yet disabled, inserts `<key>com.apple.thermalmonitord</key><true/>` in front of the final `</dict>`, backs up the original to `Documents/disabled.plist.orig`, writes, re-reads and verifies. |
 | 恢复原始 plist | Prints the state first. If changed, writes back the bundled factory bytes (embedded from this device), verifies byte equality. |
 

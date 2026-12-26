@@ -144,37 +144,52 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
     struct stat st; memset(&st, 0, sizeof st);
     errno = 0;
     if (stat(kPlistPath.UTF8String, &st) != 0) {
-        [L addObject:[NSString stringWithFormat:@"stat 失败 errno=%d (%s)", errno, strerror(errno)]];
+        [L addObject:[NSString stringWithFormat:@"状态   读取失败 stat errno=%d (%s)", errno, strerror(errno)]];
         if (stateOut) *stateOut = TCStateUnknown;
         return L;
     }
-    [L addObject:[NSString stringWithFormat:@"文件   %@", kPlistPath]];
-    [L addObject:[NSString stringWithFormat:@"stat   uid=%u gid=%u mode=%o size=%lld",
-        (unsigned)st.st_uid, (unsigned)st.st_gid, (unsigned)(st.st_mode & 0777), (long long)st.st_size]];
+    BOOL permOk = (st.st_uid == 501 && st.st_gid == 501 && (st.st_mode & 07777) == 0755);
+    NSString *perm = [NSString stringWithFormat:@"uid=%u gid=%u mode=%o %s",
+        (unsigned)st.st_uid, (unsigned)st.st_gid, (unsigned)(st.st_mode & 07777),
+        permOk ? "正常 ✓（原始为 501:501 0755）" : "异常 ✗（原始为 501:501 0755）"];
 
     errno = 0;
     NSData *cur = [NSData dataWithContentsOfFile:kPlistPath];
     if (!cur) {
-        [L addObject:[NSString stringWithFormat:@"读取失败 errno=%d (%s)", errno, strerror(errno)]];
+        [L addObject:@"状态   无法读取文件内容"];
+        [L addObject:[NSString stringWithFormat:@"权限   %@", perm]];
         if (stateOut) *stateOut = TCStateUnknown;
         return L;
     }
-    TCState stt = TCStateUnknown;
     NSPropertyListFormat fmt = 0;
     NSDictionary *dict = ParsePlist(cur, &fmt);
-    if (!dict) {
-        [L addObject:@"解析   失败（不是合法 plist）"];
-    } else {
-        [L addObject:[NSString stringWithFormat:@"解析   条目=%lu 格式=%s",
-            (unsigned long)dict.count,
-            fmt == NSPropertyListXMLFormat_v1_0 ? "xml" : (fmt == NSPropertyListBinaryFormat_v1_0 ? "binary" : "?" )]];
-        [L addObject:[NSString stringWithFormat:@"状态   %@ = %@", kThermalKey, ThermalText(dict)]];
+    TCState stt = TCStateUnknown;
+    if (dict) {
         if (dict[kThermalKey] == nil) stt = TCStateOriginal;
         else stt = [dict[kThermalKey] boolValue] ? TCStateDisabled : TCStateFalse;
     }
     BOOL same = [cur isEqualToData:ref];
-    [L addObject:[NSString stringWithFormat:@"原始件 %@（当前 %lu B / 原始 %lu B，指纹 %@ / %@）",
-        same ? @"一致 ✓" : @"不一致", (unsigned long)cur.length, (unsigned long)ref.length,
+
+    NSString *verdict;
+    if (!dict) verdict = @"解析失败（plist 已损坏）";
+    else if (same) verdict = @"初始状态（与原始件字节一致，未修改）";
+    else if (stt == TCStateDisabled) verdict = @"已修改：com.apple.thermalmonitord = true（已禁用）";
+    else if (stt == TCStateFalse) verdict = @"已修改：com.apple.thermalmonitord = false（未禁用）";
+    else verdict = @"已修改：与原始件不同，但没有 thermalmonitord 项";
+
+    [L addObject:[NSString stringWithFormat:@"状态   %@", verdict]];
+    [L addObject:[NSString stringWithFormat:@"权限   %@", perm]];
+    [L addObject:[NSString stringWithFormat:@"文件   %@", kPlistPath]];
+    if (dict) {
+        [L addObject:[NSString stringWithFormat:@"解析   条目=%lu 格式=%s",
+            (unsigned long)dict.count,
+            fmt == NSPropertyListXMLFormat_v1_0 ? "xml" : (fmt == NSPropertyListBinaryFormat_v1_0 ? "binary" : "?")]];
+        [L addObject:[NSString stringWithFormat:@"thermal %@", ThermalText(dict)]];
+    } else {
+        [L addObject:@"解析   失败（不是合法 plist）"];
+    }
+    [L addObject:[NSString stringWithFormat:@"原始件 %@（当前 %lu B，原始 %lu B，指纹 %@ / %@）",
+        same ? @"字节一致 ✓" : @"字节不一致", (unsigned long)cur.length, (unsigned long)ref.length,
         HexSHA(cur, 0), HexSHA(ref, 0)]];
 
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -398,7 +413,6 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
         NSArray<NSString *> *lines = StateLines(&st);
         [self append:@"\n== 当前状态 =="];
         for (NSString *l in lines) [self append:l];
-        [self append:@"\n指纹说明：改动只有插入 thermalmonitord 一项，指纹不同、条目 +1。"];
     }];
 }
 

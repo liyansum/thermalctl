@@ -354,19 +354,24 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
         self.sessionReady = YES;
     }
     if (!self.tokensReady) {
+        NSArray<NSString *> *paths = @[@"/", @"/private/var", @"/var/db", @"/Library", @"/System/Library"];
         NSString *failure = nil;
-        NSDictionary<NSString *, NSString *> *tokens = krw_sandbox_issue_tokens(@[@"/var/db"], NULL, &failure);
-        NSString *tok = tokens[@"/var/db"];
-        if (!tok) {
-            [self append:[NSString stringWithFormat:@"/var/db sandbox token 获取失败: %@", failure ?: @"unknown"]];
+        NSDictionary<NSString *, NSString *> *tokens = krw_sandbox_issue_tokens(paths, NULL, &failure);
+        if (!tokens.count) {
+            [self append:[NSString stringWithFormat:@"sandbox token 获取失败: %@", failure ?: @"unknown"]];
             return NO;
         }
-        int64_t h = sandbox_extension_consume(tok.UTF8String);
-        if (h < 0) {
-            [self append:[NSString stringWithFormat:@"sandbox_extension_consume 失败 handle=%lld errno=%d", h, errno]];
-            return NO;
+        BOOL dbOk = NO;
+        for (NSString *p in paths) {
+            NSString *tok = tokens[p];
+            if (!tok) continue;
+            int64_t h = sandbox_extension_consume(tok.UTF8String);
+            [self appendLog:[NSString stringWithFormat:@"sandbox %@ handle=%lld", p, h]];
+            if (h >= 0) {
+                if ([p isEqualToString:@"/var/db"]) dbOk = YES;
+            }
         }
-        [self appendLog:[NSString stringWithFormat:@"/var/db sandbox token 已获取 handle=%lld ✓", h]];
+        if (!dbOk) { [self append:@"sandbox /var/db token 消费失败"]; return NO; }
         self.tokensReady = YES;
     }
     return YES;

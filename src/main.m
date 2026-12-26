@@ -146,17 +146,16 @@ static uint64_t KrwSelfProc(void)
     return 0;
 }
 
-// fd -> proc->p_fd(+0xd0) -> fd_ofiles(+0x28)[fd] -> fp_glob(+0x10)
-//    -> fg_data(+0x38) -> vnode -> v_data(+0xe0) -> apfs_fsnode
-// offsets match FilzaJailed27's kexploit/offsets.m iOS 26.x block.
+// fd -> proc->p_fd.fd_ofiles (filedesc is embedded in proc: 0xd0 + 0x28)
+//    -> fd_ofiles[fd] -> fp_glob(+0x10) -> fg_data(+0x38) -> vnode
+//    -> v_data(+0xe0) -> apfs_fsnode
+// offsets match FilzaJailed27's apfs_own.m (proc + off_proc_p_fd + off_filedesc_fd_ofiles).
 static uint64_t KrwFsnodeForFd(int fd, NSString **detail)
 {
     uint64_t proc = KrwSelfProc();
     if (!proc) { if (detail) *detail = @"self proc not found"; return 0; }
-    uint64_t fdesc = KrwReadPtr(proc + 0xd0);
-    if (!KrwCanon(fdesc)) { if (detail) *detail = [NSString stringWithFormat:@"p_fd@0xd0=%#llx 非指针", (unsigned long long)fdesc]; return 0; }
-    uint64_t ofiles = KrwReadPtr(fdesc + 0x28);
-    if (!KrwCanon(ofiles)) { if (detail) *detail = @"fd_ofiles 非指针"; return 0; }
+    uint64_t ofiles = KrwReadPtr(proc + 0xd0 + 0x28);
+    if (!KrwCanon(ofiles)) { if (detail) *detail = [NSString stringWithFormat:@"fd_ofiles(proc+0xf8)=%#llx 非指针", (unsigned long long)ofiles]; return 0; }
     uint64_t fp = KrwReadPtr(ofiles + 8ULL * (uint64_t)fd);
     if (!KrwCanon(fp)) { if (detail) *detail = @"fileproc 非指针"; return 0; }
     uint64_t fg = KrwReadPtr(fp + 0x10);
@@ -352,6 +351,8 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
     [L addObject:[NSString stringWithFormat:@"权限   %@", perm]];
     [L addObject:[NSString stringWithFormat:@"flags  0x%x %@", st.st_flags,
         locked ? @"(uchg/schg 已设)" : @"(无锁定)"]];
+    if (stt == TCStateDisabled && !permOk)
+        [L addObject:@"提示   已禁用但权限异常 → 再按【禁用启动】会重写同样内容以修权限"];
     [L addObject:ProcLine()];
     [L addObject:[NSString stringWithFormat:@"文件   %@", kPlistPath]];
     if (dict) {
@@ -599,7 +600,23 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
         [self append:@"\n== 1/3 当前状态 =="];
         for (NSString *l in before) [self append:l];
         if (st == TCStateUnknown) { [self append:@"状态未知，放弃修改。"]; return; }
-        if (st == TCStateDisabled) { [self append:@"\n已是禁用状态，无需修改。"]; return; }
+        if (st == TCStateDisabled) {
+            [self append:@"\n已是禁用状态。"];
+            struct stat s2; memset(&s2, 0, sizeof s2);
+            BOOL okp = (stat(kPlistPath.UTF8String, &s2) == 0 &&
+                        s2.st_uid == 0 && s2.st_gid == 0 && (s2.st_mode & 07777) == 0644);
+            if (okp) { [self append:@"权限已正常（0:0 0644），无需修改。"]; return; }
+            [self append:@"权限异常 → 用当前内容重写一次来修权限（fchmod 0644 + chown 0:0）。"];
+            NSData *cur2 = [NSData dataWithContentsOfFile:kPlistPath];
+            if (!cur2) { [self append:@"读取当前文件失败。"]; return; }
+            NSString *w2 = WritePlistData(cur2);
+            [self append:[NSString stringWithFormat:@"写入结果: %@", w2]];
+            if ([w2 hasPrefix:@"打开失败"] || [w2 hasPrefix:@"写入不完整"]) { [self append:@"写入失败。"]; return; }
+            [self append:@"\n== 3/3 验证 =="];
+            TCState st2 = TCStateUnknown;
+            for (NSString *l in StateLines(&st2)) [self append:l];
+            return;
+        }
 
         // 2) build + backup + write
         [self append:@"\n== 2/3 写入 =="];

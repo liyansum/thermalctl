@@ -21,13 +21,14 @@ the write, for diffing.
 Take effect after reboot. The bundled original (`src/original_plist.h`) is a
 verbatim capture of this device's `disabled.plist` (475 bytes, 6 entries).
 
-## Persistence
+## Permissions
 
-launchd keeps the disabled set in memory and writes `disabled.plist` back from
-it on shutdown, so an edit made directly on disk is reverted by the next
-(ordinary) reboot.  After writing, the app sets the user-immutable flag
-(`chflags uchg`) on the file; launchd's write then fails and the edited file
-survives the reboot.  `恢复` writes the original bytes and keeps the file
-frozen until the next boot; press `恢复` again after the reboot to clear uchg.
-The status view shows the freeze state and whether `thermalmonitord` is
-currently running.
+The stock file is root:wheel 0644.  After every write the app runs fchmod 0644
+and chowns it back to 0:0 through the in-memory apfs_fsnode (Terminus krw),
+so the on-disk state is 0:0 0644 again.  Since a 0:0 0644 file is no longer
+writable by uid 501, the next write borrows uid 501 in the fsnode for the
+open() call only and puts 0:0 back before any byte is written.
+
+Status view expects `uid=0 gid=0 mode=644` and shows the file flags
+(`0x0` = no uchg/schg lock), the parsed plist state and whether
+thermalmonitord is running.

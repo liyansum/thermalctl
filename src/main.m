@@ -70,87 +70,175 @@ static NSString *ThermalText(NSDictionary *dict)
     return [NSString stringWithFormat:@"%@", v];
 }
 
-static BOOL IsFrozen(void)
+// ---------------------------------------------------------------------------
+// Kernel-side ownership fixup (Terminus krw).
+// The stock file is root:wheel 0644.  We are uid 501, so once it is root-owned
+// O_RDWR fails; to open it we borrow uid 501 in the in-memory apfs_fsnode for
+// the single open() call and put the real owner back before writing.  After a
+// write we make it 0644 and chown it to 0:0 through the same fsnode.
+
+static BOOL KrwKRead(uint64_t addr, void *out, size_t size)
 {
-    struct stat st; memset(&st, 0, sizeof st);
-    if (stat(kPlistPath.UTF8String, &st) != 0) return NO;
-    return (st.st_flags & (UF_IMMUTABLE | SF_IMMUTABLE)) != 0;
+    return krw_kreadbuf(addr, out, size) == KRWStatusOK;
 }
 
-// launchd keeps the disabled set in memory and writes disabled.plist back from
-// it on shutdown, which silently reverts an edit made behind its back.  The
-// user-immutable flag (uchg) makes those writes fail so the file keeps our
-// content across a reboot.  Owner (501) may set and clear it.
-static BOOL SetFrozen(BOOL frozen, NSString **detail)
+static BOOL KrwCanon(uint64_t p) { return p >= 0xffffff8000000000ULL && p != ~0ULL; }
+
+static uint64_t KrwStrip(uint64_t p)
 {
-    struct stat st; memset(&st, 0, sizeof st);
-    if (stat(kPlistPath.UTF8String, &st) != 0) {
-        if (detail) *detail = [NSString stringWithFormat:@"stat errno=%d", errno];
-        return NO;
+    if ((p & 0xFFFFFF0000000000ULL) == 0xFFFFFF0000000000ULL) return p;
+    register uint64_t ra __asm__("x0") = p;
+    __asm__(".long 0xdac143e0" : "+r"(ra));          // XPACI X0
+    register uint64_t rb __asm__("x0") = p;
+    __asm__(".long 0xdac147e0" : "+r"(rb));          // XPACD X0
+    if (KrwCanon(ra)) return ra;
+    if (KrwCanon(rb)) return rb;
+    return ra;
+}
+
+static uint64_t KrwReadPtr(uint64_t addr)
+{
+    uint64_t v = 0;
+    if (!KrwKRead(addr, &v, sizeof v)) return 0;
+    return KrwStrip(v);
+}
+
+static uint64_t KrwSelfProc(void)
+{
+    KRWProcessLayout layout = {0};
+    if (!krw_process_layout(&layout)) return 0;
+    uint64_t slide = krw_info().kernelSlide;
+    uint64_t proc = KrwReadPtr(layout.allproc + slide);
+    if (!KrwCanon(proc)) return 0;
+    int32_t self = getpid();
+    for (unsigned i = 0; proc && i < 4096; i++) {
+        int32_t pid = -1;
+        if (!KrwKRead(proc + layout.procPidOffset, &pid, sizeof pid)) break;
+        if (pid == self) return proc;
+        uint64_t next = KrwReadPtr(proc);
+        if (!KrwCanon(next) || next == proc) break;
+        proc = next;
     }
-    uint32_t want = frozen ? (st.st_flags | UF_IMMUTABLE) : (st.st_flags & ~UF_IMMUTABLE);
-    errno = 0;
-    int r = chflags(kPlistPath.UTF8String, want);
-    int e = errno;
-    struct stat st2; memset(&st2, 0, sizeof st2);
-    stat(kPlistPath.UTF8String, &st2);
-    BOOL now = (st2.st_flags & (UF_IMMUTABLE | SF_IMMUTABLE)) != 0;
-    if (detail)
-        *detail = [NSString stringWithFormat:@"chflags %@ ret=%d errno=%d flags=0x%x %@",
-            frozen ? @"uchg" : @"nouchg", r, e, st2.st_flags, (now == frozen) ? @"✓" : @"✗"];
-    return r == 0 && now == frozen;
+    return 0;
 }
 
-static NSString *ProcLine(void)
+// fd -> proc->p_fd(+0xd0) -> fd_ofiles(+0x28)[fd] -> fp_glob(+0x10)
+//    -> fg_data(+0x38) -> vnode -> v_data(+0xe0) -> apfs_fsnode
+// offsets match FilzaJailed27's kexploit/offsets.m iOS 26.x block.
+static uint64_t KrwFsnodeForFd(int fd, NSString **detail)
 {
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
-    size_t len = 0;
-    errno = 0;
-    if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0)
-        return [NSString stringWithFormat:@"进程   thermalmonitord 查询失败 errno=%d", errno];
-    char *buf = malloc(len);
-    if (!buf) return @"进程   thermalmonitord 查询失败";
-    int n = -1;
-    if (sysctl(mib, 4, buf, &len, NULL, 0) == 0) {
-        n = 0;
-        struct kinfo_proc *kp = (struct kinfo_proc *)buf;
-        size_t cnt = len / sizeof(struct kinfo_proc);
-        for (size_t i = 0; i < cnt; i++)
-            if (strcmp(kp[i].kp_proc.p_comm, "thermalmonitord") == 0) n++;
-    }
-    int e = errno;
-    free(buf);
-    if (n < 0) return [NSString stringWithFormat:@"进程   thermalmonitord 查询失败 errno=%d", e];
-    return n ? [NSString stringWithFormat:@"进程   thermalmonitord 运行中 ×%d", n]
-             : @"进程   thermalmonitord 未运行 ✓";
+    uint64_t proc = KrwSelfProc();
+    if (!proc) { if (detail) *detail = @"self proc not found"; return 0; }
+    uint64_t fdesc = KrwReadPtr(proc + 0xd0);
+    if (!KrwCanon(fdesc)) { if (detail) *detail = [NSString stringWithFormat:@"p_fd@0xd0=%#llx 非指针", (unsigned long long)fdesc]; return 0; }
+    uint64_t ofiles = KrwReadPtr(fdesc + 0x28);
+    if (!KrwCanon(ofiles)) { if (detail) *detail = @"fd_ofiles 非指针"; return 0; }
+    uint64_t fp = KrwReadPtr(ofiles + 8ULL * (uint64_t)fd);
+    if (!KrwCanon(fp)) { if (detail) *detail = @"fileproc 非指针"; return 0; }
+    uint64_t fg = KrwReadPtr(fp + 0x10);
+    if (!KrwCanon(fg)) { if (detail) *detail = @"fp_glob 非指针"; return 0; }
+    uint64_t vnode = KrwReadPtr(fg + 0x38);
+    if (!KrwCanon(vnode)) { if (detail) *detail = @"fg_data 非指针"; return 0; }
+    uint64_t fsn = KrwReadPtr(vnode + 0xe0);
+    if (!KrwCanon(fsn)) { if (detail) *detail = @"v_data 非指针"; return 0; }
+    return fsn;
 }
 
-// Writes `data` to the plist path in place.  On this device the file is
-// 501:501 0755, and the /var/db sandbox extension is already consumed, so a
-// plain O_RDWR open is enough.  Clears uchg first if a previous run set it.
+#define FSN_UID  0x80u
+#define FSN_GID  0x84u
+#define FSN_MODE 0x88u
+
+static BOOL FsnodeMatchesStat(int fd, uint64_t fsn, struct stat *stOut)
+{
+    struct stat st; if (fstat(fd, &st) != 0) return NO;
+    if (stOut) *stOut = st;
+    uint32_t ku = 0; uint16_t km = 0;
+    KrwKRead(fsn + FSN_UID, &ku, 4);
+    KrwKRead(fsn + FSN_MODE, &km, 2);
+    return ku == (uint32_t)st.st_uid && (km & 07777) == (st.st_mode & 07777) &&
+           (km & 0170000) == (st.st_mode & 0170000);
+}
+
+static int OpenPlistForWrite(NSString **note)
+{
+    errno = 0;
+    int fd = open(kPlistPath.UTF8String, O_RDWR);
+    if (fd >= 0) {
+        if (fchmod(fd, 0644) == 0) { if (note) *note = @"direct O_RDWR + fchmod 0644"; }
+        else { if (note) *note = [NSString stringWithFormat:@"direct O_RDWR; fchmod errno=%d", errno]; }
+        return fd;
+    }
+    int e1 = errno;
+    int rfd = open(kPlistPath.UTF8String, O_RDONLY);
+    if (rfd < 0) { if (note) *note = [NSString stringWithFormat:@"open O_RDWR errno=%d / O_RDONLY errno=%d", e1, errno]; return -1; }
+    NSString *why = nil;
+    uint64_t fsn = KrwFsnodeForFd(rfd, &why);
+    if (!fsn) { close(rfd); if (note) *note = [NSString stringWithFormat:@"open O_RDWR errno=%d; %@", e1, why]; return -1; }
+    struct stat st;
+    if (!FsnodeMatchesStat(rfd, fsn, &st)) { close(rfd); if (note) *note = @"fsnode layout guard 不符"; return -1; }
+    uint32_t u = 501, g = 501;
+    int w1 = krw_kwritebuf(fsn + FSN_UID, &u, 4);
+    int w2 = krw_kwritebuf(fsn + FSN_GID, &g, 4);
+    errno = 0;
+    fd = open(kPlistPath.UTF8String, O_RDWR);
+    int e2 = errno;
+    if (fd >= 0) fchmod(fd, 0644);          // still "owned" by 501 in the fsnode
+    uint32_t ou = (uint32_t)st.st_uid, og = (uint32_t)st.st_gid;
+    krw_kwritebuf(fsn + FSN_UID, &ou, 4);
+    krw_kwritebuf(fsn + FSN_GID, &og, 4);
+    close(rfd);
+    if (note)
+        *note = [NSString stringWithFormat:@"open O_RDWR errno=%d → 暂借 fsnode uid=501(%d/%d) 重开 errno=%d，已还回 %u:%u",
+            e1, w1, w2, fd < 0 ? e2 : 0, ou, og];
+    return fd;
+}
+
+static NSString *KrwChownRootFd(int fd)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0) return @"fstat 失败";
+    if (st.st_uid == 0 && st.st_gid == 0) return @"已是 0:0";
+    NSString *why = nil;
+    uint64_t fsn = KrwFsnodeForFd(fd, &why);
+    if (!fsn) return [NSString stringWithFormat:@"fsnode 遍历失败: %@", why];
+    if (!FsnodeMatchesStat(fd, fsn, NULL))
+        return @"layout guard 不符（fsnode uid/mode 与 stat 不一致，未改）";
+    int wr = krw_kwrite64_exact(fsn + FSN_UID, 0);      // uid=0, gid=0 in one qword
+    if (wr != KRWStatusOK) return [NSString stringWithFormat:@"kwrite64(fsnode+0x80)=0 失败 %d (%@)", wr, krw_last_error()];
+    return @"chown→0:0 ✓";
+}
+
 static NSString *WritePlistData(NSData *data)
 {
     struct stat sf; memset(&sf, 0, sizeof sf);
     if (stat(kPlistPath.UTF8String, &sf) == 0 && (sf.st_flags & UF_IMMUTABLE))
         chflags(kPlistPath.UTF8String, sf.st_flags & ~UF_IMMUTABLE);
-    errno = 0;
-    int fd = open(kPlistPath.UTF8String, O_RDWR);
-    if (fd < 0) {
-        int e = errno;
-        return [NSString stringWithFormat:@"open(O_RDWR) 失败 errno=%d (%s)", e, strerror(e)];
-    }
+
+    NSString *note = nil;
+    int fd = OpenPlistForWrite(&note);
+    if (fd < 0) return [NSString stringWithFormat:@"打开失败: %@", note];
+
     ssize_t w = pwrite(fd, data.bytes, data.length, 0);
     int werr = errno;
     int te = ftruncate(fd, (off_t)data.length);
     int se = fsync(fd);
+
+    // chown to 0:0 through the fsnode, then dirty the inode once more so the
+    // commit that carries the new owner lands on disk.
+    NSString *own = KrwChownRootFd(fd);
+    int te2 = ftruncate(fd, (off_t)data.length);
+    int se2 = fsync(fd);
     close(fd);
+
     struct stat st; memset(&st, 0, sizeof st);
     int sok = (stat(kPlistPath.UTF8String, &st) == 0);
     NSString *line = [NSString stringWithFormat:
-        @"pwrite=%zd/%lu ftruncate=%d fsync=%d -> uid=%u gid=%u mode=%o size=%lld",
-        w, (unsigned long)data.length, te, se,
+        @"%@ | pwrite=%zd/%lu ftruncate=%d fsync=%d | %@ | post ftruncate=%d fsync=%d | "
+        @"after uid=%u gid=%u mode=%o size=%lld flags=0x%x",
+        note, w, (unsigned long)data.length, te, se, own, te2, se2,
         sok ? (unsigned)st.st_uid : 999u, sok ? (unsigned)st.st_gid : 999u,
-        sok ? (unsigned)(st.st_mode & 0777) : 0u, sok ? (long long)st.st_size : -1];
+        sok ? (unsigned)(st.st_mode & 07777) : 0u, sok ? (long long)st.st_size : -1,
+        sok ? (unsigned)st.st_flags : 0u];
     if (w != (ssize_t)data.length)
         return [NSString stringWithFormat:@"写入不完整 errno=%d: %@", werr, line];
     return line;
@@ -206,11 +294,11 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
         if (stateOut) *stateOut = TCStateUnknown;
         return L;
     }
-    BOOL permOk = (st.st_uid == 501 && st.st_gid == 501 && (st.st_mode & 07777) == 0755);
-    NSString *permNote = permOk ? @"正常 ✓（原始为 501:501 0755）" : @"异常 ✗（原始为 501:501 0755）";
+    BOOL permOk = (st.st_uid == 0 && st.st_gid == 0 && (st.st_mode & 07777) == 0644);
+    NSString *permNote = permOk ? @"正常 ✓（应为 0:0 0644）" : @"异常 ✗（应为 0:0 0644）";
     NSString *perm = [NSString stringWithFormat:@"uid=%u gid=%u mode=%o %@",
         (unsigned)st.st_uid, (unsigned)st.st_gid, (unsigned)(st.st_mode & 07777), permNote];
-    BOOL frozen = (st.st_flags & (UF_IMMUTABLE | SF_IMMUTABLE)) != 0;
+    BOOL locked = (st.st_flags & (UF_IMMUTABLE | SF_IMMUTABLE)) != 0;
 
     errno = 0;
     NSData *cur = [NSData dataWithContentsOfFile:kPlistPath];
@@ -238,10 +326,8 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
 
     [L addObject:[NSString stringWithFormat:@"状态   %@", verdict]];
     [L addObject:[NSString stringWithFormat:@"权限   %@", perm]];
-    [L addObject:[NSString stringWithFormat:@"冻结   %@",
-        frozen ? @"uchg 已设置 ✓（launchd 无法回写）" : @"未设置（launchd 关机时会回写还原）"]];
-    if (stt == TCStateDisabled && !frozen)
-        [L addObject:@"提示   处于禁用状态但未冻结 → 重启后会被 launchd 还原"];
+    [L addObject:[NSString stringWithFormat:@"flags  0x%x %@", st.st_flags,
+        locked ? @"(uchg/schg 已设)" : @"(无锁定)"]];
     [L addObject:ProcLine()];
     [L addObject:[NSString stringWithFormat:@"文件   %@", kPlistPath]];
     if (dict) {
@@ -489,14 +575,7 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
         [self append:@"\n== 1/3 当前状态 =="];
         for (NSString *l in before) [self append:l];
         if (st == TCStateUnknown) { [self append:@"状态未知，放弃修改。"]; return; }
-        if (st == TCStateDisabled) {
-            if (IsFrozen()) { [self append:@"\n已是禁用状态且已冻结，无需修改。"]; return; }
-            [self append:@"\n已是禁用状态，但还没冻结 → 现在补设 uchg（否则重启会被 launchd 还原）。"];
-            NSString *fdd = nil;
-            BOOL fok = SetFrozen(YES, &fdd);
-            [self append:[NSString stringWithFormat:@"%@ %@", fdd, fok ? @"✓" : @"✗"]];
-            return;
-        }
+        if (st == TCStateDisabled) { [self append:@"\n已是禁用状态，无需修改。"]; return; }
 
         // 2) build + backup + write
         [self append:@"\n== 2/3 写入 =="];
@@ -524,13 +603,7 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
 
         NSString *w = WritePlistData(next);
         [self append:[NSString stringWithFormat:@"写入结果: %@", w]];
-        if ([w hasPrefix:@"open"] || [w hasPrefix:@"写入不完整"]) { [self append:@"写入失败。"]; return; }
-
-        // launchd rewrites disabled.plist from its in-memory set at shutdown;
-        // uchg makes that write fail so the edit survives a reboot.
-        NSString *fdz = nil;
-        BOOL fok = SetFrozen(YES, &fdz);
-        [self append:[NSString stringWithFormat:@"冻结（uchg）: %@ %@", fdz, fok ? @"✓" : @"✗"]];
+        if ([w hasPrefix:@"打开失败"] || [w hasPrefix:@"写入不完整"]) { [self append:@"写入失败。"]; return; }
 
         // 3) verify by re-reading
         [self append:@"\n== 3/3 验证 =="];
@@ -541,10 +614,7 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
         BOOL aok = now ? [now writeToFile:after atomically:YES] : NO;
         [self append:[NSString stringWithFormat:@"导出修改后文件 -> Documents/disabled.plist.after ok=%d（%lu B，指纹 %@）",
             aok, (unsigned long)now.length, HexSHA(now, 0)]];
-        if (st2 == TCStateDisabled && fok)
-            [self append:@"\n结果: 已禁用并冻结 ✓  重启（普通关机重启也行）后生效。"];
-        else if (st2 == TCStateDisabled)
-            [self append:@"\n结果: 已禁用，但冻结失败 → 重启可能被还原，请检查上面 errno。"];
+        if (st2 == TCStateDisabled) [self append:@"\n结果: 已禁用 ✓  重启后生效。"];
         else [self append:@"\n结果: 写入后仍未处于禁用状态，请检查。"];
     }];
 }
@@ -561,21 +631,7 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
 
         NSData *cur = [NSData dataWithContentsOfFile:kPlistPath];
         NSData *ref = ReferenceData();
-        BOOL isOriginal = cur && [cur isEqualToData:ref];
-
-        if (isOriginal) {
-            if (!IsFrozen()) { [self append:@"\n已是原始状态（与原始件字节一致），无需恢复。"]; return; }
-            // original + frozen: this press is the post-reboot "release freeze" step
-            [self append:@"\n== 2/2 解除冻结 =="];
-            NSString *fdz = nil;
-            BOOL ok = SetFrozen(NO, &fdz);
-            [self append:[NSString stringWithFormat:@"%@ %@", fdz, ok ? @"✓" : @"✗"]];
-            TCState st2 = TCStateUnknown;
-            for (NSString *l in StateLines(&st2)) [self append:l];
-            [self append:ok ? @"\n结果: 已是原始状态，冻结已解除，文件恢复可写 ✓"
-                            : @"\n结果: 解除冻结失败，请检查上面 errno。"];
-            return;
-        }
+        if (cur && [cur isEqualToData:ref]) { [self append:@"\n已是原始状态（与原始件字节一致），无需恢复。"]; return; }
 
         // 2) write the bundled original bytes back
         [self append:@"\n== 2/3 写回原始字节 =="];
@@ -587,13 +643,7 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
         }
         NSString *w = WritePlistData(ref);
         [self append:[NSString stringWithFormat:@"写入结果: %@", w]];
-        if ([w hasPrefix:@"open"] || [w hasPrefix:@"写入不完整"]) { [self append:@"写入失败。"]; return; }
-
-        // keep it frozen until after the next boot: launchd's in-memory set for
-        // this boot still contains thermalmonitord and would re-add it at shutdown.
-        NSString *fdz = nil;
-        BOOL fok = SetFrozen(YES, &fdz);
-        [self append:[NSString stringWithFormat:@"保持冻结（uchg）: %@ %@", fdz, fok ? @"✓" : @"✗"]];
+        if ([w hasPrefix:@"打开失败"] || [w hasPrefix:@"写入不完整"]) { [self append:@"写入失败。"]; return; }
 
         // 3) verify
         [self append:@"\n== 3/3 验证 =="];
@@ -607,7 +657,7 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
         [self append:[NSString stringWithFormat:@"导出当前文件 -> Documents/disabled.plist.after ok=%d（%lu B，指纹 %@）",
             aok, (unsigned long)now.length, HexSHA(now, 0)]];
         if (st2 == TCStateOriginal && byteSame)
-            [self append:@"\n结果: 已恢复原始状态并保持冻结 ✓\n重启后生效。重启后（状态=初始状态）再按一次【恢复】即可解除冻结。"];
+            [self append:@"\n结果: 已恢复原始状态 ✓  重启后生效。"];
         else
             [self append:@"\n结果: 恢复后状态不符，请检查。"];
     }];

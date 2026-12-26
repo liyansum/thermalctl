@@ -1,0 +1,65 @@
+name: build-thermalctl
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Select Xcode with iOS 27 SDK
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          for X in $(ls -d /Applications/Xcode*.app | sort -V); do
+            sudo xcode-select -s "$X" || continue
+            echo "== $X"
+            xcodebuild -version
+            if xcodebuild -showsdks 2>/dev/null | grep -q 'iphoneos27'; then
+              echo "selected $X"
+              exit 0
+            fi
+          done
+          echo "no Xcode with iOS 27 SDK found"
+          exit 1
+
+      - name: Build ThermalCtl (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project ThermalCtl.xcodeproj \
+            -target ThermalCtl \
+            -configuration Release \
+            -sdk iphoneos \
+            ARCHS=arm64e \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tail -40
+
+      - name: Package unsigned IPA
+        run: |
+          APP=$(find build -maxdepth 4 -name 'ThermalCtl.app' -type d | head -1)
+          echo "APP=$APP"
+          test -n "$APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qr ThermalCtl.ipa Payload
+          ls -l ThermalCtl.ipa
+
+      - name: Upload artifact (1 day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ThermalCtl-ipa
+          path: ThermalCtl.ipa
+          retention-days: 1

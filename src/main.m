@@ -70,11 +70,69 @@ static NSString *ThermalText(NSDictionary *dict)
     return [NSString stringWithFormat:@"%@", v];
 }
 
+static BOOL IsFrozen(void)
+{
+    struct stat st; memset(&st, 0, sizeof st);
+    if (stat(kPlistPath.UTF8String, &st) != 0) return NO;
+    return (st.st_flags & (UF_IMMUTABLE | SF_IMMUTABLE)) != 0;
+}
+
+// launchd keeps the disabled set in memory and writes disabled.plist back from
+// it on shutdown, which silently reverts an edit made behind its back.  The
+// user-immutable flag (uchg) makes those writes fail so the file keeps our
+// content across a reboot.  Owner (501) may set and clear it.
+static BOOL SetFrozen(BOOL frozen, NSString **detail)
+{
+    struct stat st; memset(&st, 0, sizeof st);
+    if (stat(kPlistPath.UTF8String, &st) != 0) {
+        if (detail) *detail = [NSString stringWithFormat:@"stat errno=%d", errno];
+        return NO;
+    }
+    uint32_t want = frozen ? (st.st_flags | UF_IMMUTABLE) : (st.st_flags & ~UF_IMMUTABLE);
+    errno = 0;
+    int r = chflags(kPlistPath.UTF8String, want);
+    int e = errno;
+    struct stat st2; memset(&st2, 0, sizeof st2);
+    stat(kPlistPath.UTF8String, &st2);
+    BOOL now = (st2.st_flags & (UF_IMMUTABLE | SF_IMMUTABLE)) != 0;
+    if (detail)
+        *detail = [NSString stringWithFormat:@"chflags %@ ret=%d errno=%d flags=0x%x %@",
+            frozen ? @"uchg" : @"nouchg", r, e, st2.st_flags, (now == frozen) ? @"✓" : @"✗"];
+    return r == 0 && now == frozen;
+}
+
+static NSString *ProcLine(void)
+{
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t len = 0;
+    errno = 0;
+    if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0)
+        return [NSString stringWithFormat:@"进程   thermalmonitord 查询失败 errno=%d", errno];
+    char *buf = malloc(len);
+    if (!buf) return @"进程   thermalmonitord 查询失败";
+    int n = -1;
+    if (sysctl(mib, 4, buf, &len, NULL, 0) == 0) {
+        n = 0;
+        struct kinfo_proc *kp = (struct kinfo_proc *)buf;
+        size_t cnt = len / sizeof(struct kinfo_proc);
+        for (size_t i = 0; i < cnt; i++)
+            if (strcmp(kp[i].kp_proc.p_comm, "thermalmonitord") == 0) n++;
+    }
+    int e = errno;
+    free(buf);
+    if (n < 0) return [NSString stringWithFormat:@"进程   thermalmonitord 查询失败 errno=%d", e];
+    return n ? [NSString stringWithFormat:@"进程   thermalmonitord 运行中 ×%d", n]
+             : @"进程   thermalmonitord 未运行 ✓";
+}
+
 // Writes `data` to the plist path in place.  On this device the file is
 // 501:501 0755, and the /var/db sandbox extension is already consumed, so a
-// plain O_RDWR open is enough.
+// plain O_RDWR open is enough.  Clears uchg first if a previous run set it.
 static NSString *WritePlistData(NSData *data)
 {
+    struct stat sf; memset(&sf, 0, sizeof sf);
+    if (stat(kPlistPath.UTF8String, &sf) == 0 && (sf.st_flags & UF_IMMUTABLE))
+        chflags(kPlistPath.UTF8String, sf.st_flags & ~UF_IMMUTABLE);
     errno = 0;
     int fd = open(kPlistPath.UTF8String, O_RDWR);
     if (fd < 0) {
@@ -149,9 +207,10 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
         return L;
     }
     BOOL permOk = (st.st_uid == 501 && st.st_gid == 501 && (st.st_mode & 07777) == 0755);
-    NSString *perm = [NSString stringWithFormat:@"uid=%u gid=%u mode=%o %s",
-        (unsigned)st.st_uid, (unsigned)st.st_gid, (unsigned)(st.st_mode & 07777),
-        permOk ? "正常 ✓（原始为 501:501 0755）" : "异常 ✗（原始为 501:501 0755）"];
+    NSString *permNote = permOk ? @"正常 ✓（原始为 501:501 0755）" : @"异常 ✗（原始为 501:501 0755）";
+    NSString *perm = [NSString stringWithFormat:@"uid=%u gid=%u mode=%o %@",
+        (unsigned)st.st_uid, (unsigned)st.st_gid, (unsigned)(st.st_mode & 07777), permNote];
+    BOOL frozen = (st.st_flags & (UF_IMMUTABLE | SF_IMMUTABLE)) != 0;
 
     errno = 0;
     NSData *cur = [NSData dataWithContentsOfFile:kPlistPath];
@@ -179,6 +238,11 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
 
     [L addObject:[NSString stringWithFormat:@"状态   %@", verdict]];
     [L addObject:[NSString stringWithFormat:@"权限   %@", perm]];
+    [L addObject:[NSString stringWithFormat:@"冻结   %@",
+        frozen ? @"uchg 已设置 ✓（launchd 无法回写）" : @"未设置（launchd 关机时会回写还原）"]];
+    if (stt == TCStateDisabled && !frozen)
+        [L addObject:@"提示   处于禁用状态但未冻结 → 重启后会被 launchd 还原"];
+    [L addObject:ProcLine()];
     [L addObject:[NSString stringWithFormat:@"文件   %@", kPlistPath]];
     if (dict) {
         [L addObject:[NSString stringWithFormat:@"解析   条目=%lu 格式=%s",
@@ -425,7 +489,14 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
         [self append:@"\n== 1/3 当前状态 =="];
         for (NSString *l in before) [self append:l];
         if (st == TCStateUnknown) { [self append:@"状态未知，放弃修改。"]; return; }
-        if (st == TCStateDisabled) { [self append:@"\n已是禁用状态，无需修改。"]; return; }
+        if (st == TCStateDisabled) {
+            if (IsFrozen()) { [self append:@"\n已是禁用状态且已冻结，无需修改。"]; return; }
+            [self append:@"\n已是禁用状态，但还没冻结 → 现在补设 uchg（否则重启会被 launchd 还原）。"];
+            NSString *fdd = nil;
+            BOOL fok = SetFrozen(YES, &fdd);
+            [self append:[NSString stringWithFormat:@"%@ %@", fdd, fok ? @"✓" : @"✗"]];
+            return;
+        }
 
         // 2) build + backup + write
         [self append:@"\n== 2/3 写入 =="];
@@ -455,6 +526,12 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
         [self append:[NSString stringWithFormat:@"写入结果: %@", w]];
         if ([w hasPrefix:@"open"] || [w hasPrefix:@"写入不完整"]) { [self append:@"写入失败。"]; return; }
 
+        // launchd rewrites disabled.plist from its in-memory set at shutdown;
+        // uchg makes that write fail so the edit survives a reboot.
+        NSString *fdz = nil;
+        BOOL fok = SetFrozen(YES, &fdz);
+        [self append:[NSString stringWithFormat:@"冻结（uchg）: %@ %@", fdz, fok ? @"✓" : @"✗"]];
+
         // 3) verify by re-reading
         [self append:@"\n== 3/3 验证 =="];
         TCState st2 = TCStateUnknown;
@@ -464,7 +541,10 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
         BOOL aok = now ? [now writeToFile:after atomically:YES] : NO;
         [self append:[NSString stringWithFormat:@"导出修改后文件 -> Documents/disabled.plist.after ok=%d（%lu B，指纹 %@）",
             aok, (unsigned long)now.length, HexSHA(now, 0)]];
-        if (st2 == TCStateDisabled) [self append:@"\n结果: 已禁用 ✓  重启后生效。"];
+        if (st2 == TCStateDisabled && fok)
+            [self append:@"\n结果: 已禁用并冻结 ✓  重启（普通关机重启也行）后生效。"];
+        else if (st2 == TCStateDisabled)
+            [self append:@"\n结果: 已禁用，但冻结失败 → 重启可能被还原，请检查上面 errno。"];
         else [self append:@"\n结果: 写入后仍未处于禁用状态，请检查。"];
     }];
 }
@@ -478,9 +558,24 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
         [self append:@"\n== 1/3 当前状态 =="];
         for (NSString *l in before) [self append:l];
         if (st == TCStateUnknown) { [self append:@"状态未知，放弃修改。"]; return; }
+
         NSData *cur = [NSData dataWithContentsOfFile:kPlistPath];
         NSData *ref = ReferenceData();
-        if (cur && [cur isEqualToData:ref]) { [self append:@"\n已是原始状态（与原始件字节一致），无需恢复。"]; return; }
+        BOOL isOriginal = cur && [cur isEqualToData:ref];
+
+        if (isOriginal) {
+            if (!IsFrozen()) { [self append:@"\n已是原始状态（与原始件字节一致），无需恢复。"]; return; }
+            // original + frozen: this press is the post-reboot "release freeze" step
+            [self append:@"\n== 2/2 解除冻结 =="];
+            NSString *fdz = nil;
+            BOOL ok = SetFrozen(NO, &fdz);
+            [self append:[NSString stringWithFormat:@"%@ %@", fdz, ok ? @"✓" : @"✗"]];
+            TCState st2 = TCStateUnknown;
+            for (NSString *l in StateLines(&st2)) [self append:l];
+            [self append:ok ? @"\n结果: 已是原始状态，冻结已解除，文件恢复可写 ✓"
+                            : @"\n结果: 解除冻结失败，请检查上面 errno。"];
+            return;
+        }
 
         // 2) write the bundled original bytes back
         [self append:@"\n== 2/3 写回原始字节 =="];
@@ -494,6 +589,12 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
         [self append:[NSString stringWithFormat:@"写入结果: %@", w]];
         if ([w hasPrefix:@"open"] || [w hasPrefix:@"写入不完整"]) { [self append:@"写入失败。"]; return; }
 
+        // keep it frozen until after the next boot: launchd's in-memory set for
+        // this boot still contains thermalmonitord and would re-add it at shutdown.
+        NSString *fdz = nil;
+        BOOL fok = SetFrozen(YES, &fdz);
+        [self append:[NSString stringWithFormat:@"保持冻结（uchg）: %@ %@", fdz, fok ? @"✓" : @"✗"]];
+
         // 3) verify
         [self append:@"\n== 3/3 验证 =="];
         TCState st2 = TCStateUnknown;
@@ -502,14 +603,15 @@ static NSArray<NSString *> *StateLines(TCState *stateOut)
         BOOL byteSame = now && [now isEqualToData:ref];
         NSString *after = [docs stringByAppendingPathComponent:@"disabled.plist.after"];
         BOOL aok = now ? [now writeToFile:after atomically:YES] : NO;
-        [self append:[NSString stringWithFormat:@"恢复后与原始件字节一致: %s", byteSame ? "YES ✓" : "NO"]];
+        [self append:[NSString stringWithFormat:@"恢复后与原始件字节一致: %@", byteSame ? @"YES ✓" : @"NO"]];
         [self append:[NSString stringWithFormat:@"导出当前文件 -> Documents/disabled.plist.after ok=%d（%lu B，指纹 %@）",
             aok, (unsigned long)now.length, HexSHA(now, 0)]];
-        if (st2 == TCStateOriginal && byteSame) [self append:@"\n结果: 已恢复原始状态 ✓  重启后生效。"];
-        else [self append:@"\n结果: 恢复后状态不符，请检查。"];
+        if (st2 == TCStateOriginal && byteSame)
+            [self append:@"\n结果: 已恢复原始状态并保持冻结 ✓\n重启后生效。重启后（状态=初始状态）再按一次【恢复】即可解除冻结。"];
+        else
+            [self append:@"\n结果: 恢复后状态不符，请检查。"];
     }];
 }
-
 @end
 
 @interface ThermalCtlSceneDelegate : UIResponder <UIWindowSceneDelegate>

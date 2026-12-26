@@ -20,3 +20,14 @@ the write, for diffing.
 
 Take effect after reboot. The bundled original (`src/original_plist.h`) is a
 verbatim capture of this device's `disabled.plist` (475 bytes, 6 entries).
+
+## Persistence
+
+launchd keeps the disabled set in memory and writes `disabled.plist` back from
+it on shutdown, so an edit made directly on disk is reverted by the next
+(ordinary) reboot.  After writing, the app sets the user-immutable flag
+(`chflags uchg`) on the file; launchd's write then fails and the edited file
+survives the reboot.  `恢复` writes the original bytes and keeps the file
+frozen until the next boot; press `恢复` again after the reboot to clear uchg.
+The status view shows the freeze state and whether `thermalmonitord` is
+currently running.
